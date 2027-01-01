@@ -1,0 +1,630 @@
+/**
+ * Standalone production server for LinguaVerse.
+ * Serves static dist/ + API routes (/api/sync, /api/store, /api/health).
+ * Production data is encrypted and persisted through the GitHub Contents API;
+ * local development falls back to a JSON file under TMPDIR.
+ */
+import http from "node:http";
+import { readFile, writeFile, mkdir, rename } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { join, extname, dirname } from "node:path";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import tls from "node:tls";
+
+const DIST = join(import.meta.dirname, "dist");
+const PORT = process.env.PORT || 5180;
+// All 9 supported languages, kept in sync with src/data/languages.ts
+const ALL_LANGS = ["en", "ja", "ko", "fr", "de", "es", "it", "pt", "ru"];
+// 两个站的账号完全独立：语言站沿用历史 "lv:"，数学站使用新的 "mv:"。
+const SITE_PREFIX = { language: "lv:", math: "mv:" };
+function normalizeSite(value) {
+  return value === "math" ? "math" : "language";
+}
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const DATA_FILE = join(process.env.TMPDIR || "/tmp", "linguaverse-store.json");
+const GITHUB_REPO = process.env.GITHUB_REPOSITORY || "lcz-ok/English";
+const GITHUB_BRANCH = process.env.GITHUB_DATA_BRANCH || "cloud-data";
+const GITHUB_PATH = process.env.GITHUB_DATA_PATH || "linguaverse.json";
+const USE_GITHUB = Boolean(process.env.GITHUB_TOKEN && process.env.DATA_ENCRYPTION_KEY);
+const DATA_URL = `https://api.github.com/repos/${GITHUB_REPO}/contents/${GITHUB_PATH}`;
+
+// ---------- AI / 邮件常量 ----------
+const MAIL_SENDER = "Lczdyx2026@163.com";
+const MAIL_SMTP_HOST = "smtp.163.com";
+const MAIL_SMTP_PORT = 465;
+const MAIL_SMTP_PASS = process.env.MAIL_SMTP_PASS || "UJVKa37qDerTZz9T";
+const DEFAULT_AI_CONFIG = { enabled: false, apiUrl: "", model: "", apiKey: "", systemPrompt: "你是这个学习平台的智能助手，回答简洁、友好、用中文。" };
+
+function encrypt(values) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", Buffer.from(process.env.DATA_ENCRYPTION_KEY, "hex"), iv);
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(values), "utf8"), cipher.final()]);
+  return { version: 1, iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), data: ciphertext.toString("base64") };
+}
+
+function decrypt(envelope) {
+  const decipher = createDecipheriv("aes-256-gcm", Buffer.from(process.env.DATA_ENCRYPTION_KEY, "hex"), Buffer.from(envelope.iv, "base64"));
+  decipher.setAuthTag(Buffer.from(envelope.tag, "base64"));
+  const plaintext = Buffer.concat([decipher.update(Buffer.from(envelope.data, "base64")), decipher.final()]);
+  return JSON.parse(plaintext.toString("utf8"));
+}
+
+async function githubRequest(init = {}) {
+  const url = init.method === "PUT" ? DATA_URL : `${DATA_URL}?ref=${encodeURIComponent(GITHUB_BRANCH)}`;
+  return fetch(url, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+      Accept: "application/vnd.github+json",
+      "User-Agent": "LinguaVerse-Cloud",
+      "Content-Type": "application/json",
+      ...init.headers,
+    },
+  });
+}
+
+async function readStore() {
+  if (USE_GITHUB) {
+    const resp = await githubRequest();
+    if (resp.status === 404) return { values: {}, sha: null };
+    if (!resp.ok) throw new Error(`Cloud storage read failed: ${resp.status}`);
+    const body = await resp.json();
+    const envelope = JSON.parse(Buffer.from(body.content, "base64").toString("utf8"));
+    return { values: decrypt(envelope), sha: body.sha };
+  }
+  try {
+    return { values: JSON.parse(await readFile(DATA_FILE, "utf8")), sha: null };
+  } catch {
+    return { values: {}, sha: null };
+  }
+}
+
+async function writeStore(snapshot) {
+  if (USE_GITHUB) {
+    const content = Buffer.from(JSON.stringify(encrypt(snapshot.values))).toString("base64");
+    const resp = await githubRequest({
+      method: "PUT",
+      body: JSON.stringify({
+        message: "chore: persist LinguaVerse cloud data",
+        content,
+        branch: GITHUB_BRANCH,
+        ...(snapshot.sha ? { sha: snapshot.sha } : {}),
+      }),
+    });
+    if (!resp.ok) {
+      const error = new Error(`Cloud storage write failed: ${resp.status}`);
+      error.status = resp.status;
+      throw error;
+    }
+    return;
+  }
+  await mkdir(dirname(DATA_FILE), { recursive: true });
+  const temporary = `${DATA_FILE}.${process.pid}.tmp`;
+  await writeFile(temporary, JSON.stringify(snapshot.values), "utf8");
+  await rename(temporary, DATA_FILE);
+}
+
+// Read-before-write plus conflict retries keeps independent instances from
+// silently overwriting a newer cloud revision.
+async function mutateStore(mutator) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const snapshot = await readStore();
+    if (!mutator(snapshot.values)) return snapshot.values;
+    try {
+      await writeStore(snapshot);
+      return snapshot.values;
+    } catch (error) {
+      if (error.status !== 409 || attempt === 3) throw error;
+    }
+  }
+  throw new Error("Cloud storage conflict");
+}
+
+// ---------- CORS ----------
+function setCORS(res) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+function json(res, status, data) {
+  setCORS(res);
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(data));
+}
+
+// ---------- Built-in accounts & auth ----------
+const AVATARS = ["🐱", "🐼", "🦊", "🐧", "🦉", "🐰", "🐯", "🦁", "🐨", "🐸", "🐻", "🐹", "🦄", "🐲", "🦋"];
+
+function hash(pw) {
+  let h = 0;
+  for (let i = 0; i < pw.length; i++) { h = (h << 5) - h + pw.charCodeAt(i); h |= 0; }
+  return h;
+}
+function hashPassword(pw) { return "h" + hash(pw); }
+// SHA-256 摘要：内置账号与新注册账号使用，仓库里不保存明文密码。
+function sha256Hex(value) { return createHash("sha256").update(value, "utf8").digest("hex"); }
+
+const ADMIN_EMAIL = "lczdyx2026@163.com";
+const ADMIN_PW_HASH = "df59498bfca077115ec6558334aa0cc5263432ee50f0bc471b778b04bc8bcca1";
+const GUEST_EMAIL = "123@123";
+const GUEST_PW_HASH = "8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92";
+
+function ensureBuiltins(users) {
+  let added = false;
+  const ai = users.findIndex(u => u.email === ADMIN_EMAIL);
+  if (ai === -1) {
+    users.unshift({ id: "admin", name: "管理员", email: ADMIN_EMAIL, passwordHash: ADMIN_PW_HASH, avatar: "👑", preferredLangs: ALL_LANGS, goal: "平台管理", createdAt: Date.now(), isAdmin: true });
+    added = true;
+  } else {
+    users[ai] = { ...users[ai], passwordHash: ADMIN_PW_HASH, isAdmin: true };
+    if (!users[ai].preferredLangs?.length) users[ai].preferredLangs = ALL_LANGS;
+  }
+  const gi = users.findIndex(u => u.email === GUEST_EMAIL);
+  if (gi === -1) {
+    users.unshift({ id: "guest", name: "游客体验", email: GUEST_EMAIL, passwordHash: GUEST_PW_HASH, avatar: "🦊", preferredLangs: ALL_LANGS, goal: "体验探索", createdAt: Date.now() });
+    added = true;
+  } else {
+    users[gi] = { ...users[gi], passwordHash: GUEST_PW_HASH };
+    if (!users[gi].preferredLangs?.length) users[gi].preferredLangs = ALL_LANGS;
+  }
+  return { users, added };
+}
+
+function emptyProgress(uid) {
+  return { userId: uid, completedLessons: [], xp: 0, streak: 0, lastStudyDate: null, daysActive: [], wordsLearned: 0, perfectScores: 0, unlockedAchievements: [], dailyXp: {} };
+}
+
+function verifyUser(users, email, passwordHash) {
+  const normalized = email.trim().toLowerCase();
+  const found = users.find(u => u.email.toLowerCase() === normalized);
+  if (!found || found.passwordHash !== passwordHash) return null;
+  return found;
+}
+
+// A regular user may only edit their own profile — never role or ban flags.
+function mergeProfile(existing, incoming) {
+  if (!incoming || typeof incoming !== "object") return existing;
+  const langs = Array.isArray(incoming.preferredLangs)
+    ? incoming.preferredLangs.filter(l => typeof l === "string" && ALL_LANGS.includes(l))
+    : existing.preferredLangs;
+  return {
+    ...existing,
+    name: typeof incoming.name === "string" && incoming.name.trim() ? incoming.name.trim() : existing.name,
+    avatar: typeof incoming.avatar === "string" && incoming.avatar ? incoming.avatar : existing.avatar,
+    goal: typeof incoming.goal === "string" && incoming.goal ? incoming.goal : existing.goal,
+    preferredLangs: langs,
+  };
+}
+
+function readCredentials(req, body) {
+  const query = new URL(req.url, "http://localhost").searchParams;
+  const email = String(body.email ?? query.get("email") ?? "").trim().toLowerCase();
+  const password = typeof body.password === "string" ? body.password : query.get("password") || "";
+  const auth = typeof body.auth === "string" ? body.auth : query.get("auth") || "";
+  if (!email || (!password && !auth)) return null;
+  return { email, password: password || undefined, auth: auth || undefined };
+}
+
+// 明文密码校验：同时兼容 SHA-256 摘要与旧版哈希。
+function verifyWithPassword(users, email, password) {
+  return verifyUser(users, email, sha256Hex(password)) ?? verifyUser(users, email, hashPassword(password));
+}
+
+// Seeds built-ins for the given site namespace and returns whether the snapshot changed.
+function seedStore(data, prefix) {
+  const users = Array.isArray(data[prefix + "users"]) ? data[prefix + "users"] : [];
+  const progress = data[prefix + "progress"] && typeof data[prefix + "progress"] === "object" ? data[prefix + "progress"] : {};
+  const { users: finalUsers, added } = ensureBuiltins(users);
+  let changed = added;
+  data[prefix + "users"] = finalUsers;
+  data[prefix + "progress"] = progress;
+  if (!progress["admin"]) { progress["admin"] = emptyProgress("admin"); changed = true; }
+  if (!progress["guest"]) { progress["guest"] = emptyProgress("guest"); changed = true; }
+  return changed;
+}
+
+// ---------- API handlers ----------
+// Login / register / pull. Only POST is accepted: anonymous GETs must never
+// receive the user table (which contains password hashes).
+async function handleSync(req, res) {
+  if (req.method !== "POST") {
+    return json(res, 401, { ok: false, error: "authentication required" });
+  }
+  const body = await readBody(req);
+  const action = body.action === "register" ? "register" : "login";
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!email) return json(res, 400, { ok: false, error: "请填写邮箱" });
+  const site = normalizeSite(body.site);
+  const prefix = SITE_PREFIX[site];
+
+  const values = await mutateStore((data) => seedStore(data, prefix));
+  const users = Array.isArray(values[prefix + "users"]) ? values[prefix + "users"] : [];
+  const progress = values[prefix + "progress"] && typeof values[prefix + "progress"] === "object" ? values[prefix + "progress"] : {};
+
+  if (action === "register") {
+    const password = typeof body.password === "string" ? body.password : "";
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name || !password) return json(res, 400, { ok: false, error: "请完整填写信息" });
+    if (password.length < 6) return json(res, 400, { ok: false, error: "密码至少 6 位" });
+    if (!EMAIL_RE.test(email)) return json(res, 400, { ok: false, error: "邮箱格式不正确" });
+    if (users.some(u => u.email.toLowerCase() === email)) return json(res, 409, { ok: false, error: "该邮箱已在本站注册" });
+
+    // 注册必须先通过邮箱验证码
+    const code = typeof body.code === "string" ? body.code.trim() : "";
+    const codeEntry = values["reg-code:" + email];
+    if (!codeEntry || Date.now() > codeEntry.expiresAt) {
+      return json(res, 400, { ok: false, error: "验证码已过期，请重新获取" });
+    }
+    if (codeEntry.code !== code) {
+      return json(res, 400, { ok: false, error: "验证码不正确" });
+    }
+
+    const langs = Array.isArray(body.preferredLangs) ? body.preferredLangs.filter(l => typeof l === "string" && ALL_LANGS.includes(l)) : [];
+    const newUser = {
+      id: `u-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      email,
+      passwordHash: hashPassword(password),
+      avatar: AVATARS[users.length % AVATARS.length],
+      preferredLangs: langs.length ? langs : ["en"],
+      goal: typeof body.goal === "string" && body.goal ? body.goal : "日常交流",
+      createdAt: Date.now(),
+    };
+    const newProgress = emptyProgress(newUser.id);
+    await mutateStore((data) => {
+      const list = Array.isArray(data[prefix + "users"]) ? data[prefix + "users"] : [];
+      list.push(newUser);
+      data[prefix + "users"] = list;
+      const all = data[prefix + "progress"] && typeof data[prefix + "progress"] === "object" ? data[prefix + "progress"] : {};
+      all[newUser.id] = newProgress;
+      data[prefix + "progress"] = all;
+      return true;
+    });
+    return json(res, 200, { ok: true, data: { me: newUser, myProgress: newProgress } });
+  }
+
+  const password = typeof body.password === "string" ? body.password : "";
+  const auth = typeof body.auth === "string" ? body.auth : "";
+  if (!password && !auth) return json(res, 400, { ok: false, error: "缺少登录凭据" });
+  const me = password ? verifyWithPassword(users, email, password) : verifyUser(users, email, auth);
+  if (!me) return json(res, 401, { ok: false, error: "邮箱或密码错误" });
+  if (me.banned) return json(res, 403, { ok: false, error: "该账号已被封禁，请联系管理员" });
+
+  const myProgress = progress[me.id] || emptyProgress(me.id);
+  const data = me.isAdmin ? { me, myProgress, users, progress, admin: true } : { me, myProgress };
+  return json(res, 200, { ok: true, data });
+}
+
+async function handleStore(req, res) {
+  const body = req.method === "POST" ? await readBody(req) : {};
+  const cred = readCredentials(req, body);
+  if (!cred) return json(res, 401, { ok: false, error: "authentication required" });
+  const site = normalizeSite(body.site ?? new URL(req.url, "http://localhost").searchParams.get("site"));
+  const prefix = SITE_PREFIX[site];
+
+  const values = await mutateStore((data) => seedStore(data, prefix));
+  const users = Array.isArray(values[prefix + "users"]) ? values[prefix + "users"] : [];
+  const me = cred.password ? verifyWithPassword(users, cred.email, cred.password) : verifyUser(users, cred.email, cred.auth || "");
+  if (!me) return json(res, 401, { ok: false, error: "invalid credentials" });
+  if (me.banned) return json(res, 403, { ok: false, error: "account banned" });
+
+  if (req.method === "GET") {
+    const url = new URL(req.url, "http://localhost");
+    const key = url.searchParams.get("key") || "";
+    if (!key) return json(res, 400, { ok: false, error: "missing key" });
+    if ((key === "users" || key === "progress") && !me.isAdmin) {
+      return json(res, 403, { ok: false, error: "forbidden" });
+    }
+    return json(res, 200, { ok: true, data: { key, value: values[prefix + key] ?? null } });
+  }
+
+  if (req.method === "POST") {
+    const { key, value } = body;
+    if (!key) return json(res, 400, { ok: false, error: "missing key" });
+
+    if (key === "users") {
+      await mutateStore((data) => {
+        const stored = Array.isArray(data[prefix + "users"]) ? data[prefix + "users"] : [];
+        if (me.isAdmin) {
+          if (!Array.isArray(value)) return false;
+          const cleaned = value.filter(u => u && typeof u === "object" && typeof u.id === "string" && typeof u.email === "string");
+          data[prefix + "users"] = ensureBuiltins(cleaned).users;
+        } else {
+          const incoming = Array.isArray(value) ? value.find(u => u && u.id === me.id) : value;
+          data[prefix + "users"] = stored.map(u => (u.id === me.id ? mergeProfile(u, incoming) : u));
+        }
+        return true;
+      });
+      return json(res, 200, { ok: true, data: { key, saved: true } });
+    }
+
+    if (key === "progress") {
+      await mutateStore((data) => {
+        const stored = data[prefix + "progress"] && typeof data[prefix + "progress"] === "object" ? data[prefix + "progress"] : {};
+        if (me.isAdmin) {
+          data[prefix + "progress"] = value && typeof value === "object" ? value : {};
+        } else {
+          const mine = value && typeof value === "object" ? value[me.id] : null;
+          if (mine) stored[me.id] = mine;
+          data[prefix + "progress"] = stored;
+        }
+        return true;
+      });
+      return json(res, 200, { ok: true, data: { key, saved: true } });
+    }
+
+    // Other buckets (community posts, etc.) only require a valid login.
+    await mutateStore((data) => {
+      data[prefix + key] = value ?? null;
+      return true;
+    });
+    return json(res, 200, { ok: true, data: { key, saved: true } });
+  }
+
+  json(res, 405, { ok: false, error: "method not allowed" });
+}
+
+function handleHealth(res) {
+  json(res, 200, { ok: true, data: { service: "LinguaVerse Cloud", time: new Date().toISOString(), kvAvailable: true, persistent: USE_GITHUB, storage: USE_GITHUB ? "encrypted-cloud" : "local-file" } });
+}
+
+// ---------- AI 配置 ----------
+function getAiConfig(values) {
+  return { ...DEFAULT_AI_CONFIG, ...(values["ai-config"] || {}) };
+}
+function maskAiConfig(cfg) {
+  const { apiKey, ...rest } = cfg;
+  return { ...rest, hasApiKey: Boolean(apiKey) };
+}
+
+async function handleAiConfig(req, res) {
+  const values = (await readStore()).values;
+  if (req.method === "GET") {
+    return json(res, 200, { ok: true, data: { config: maskAiConfig(getAiConfig(values)) } });
+  }
+  if (req.method === "POST") {
+    const body = await readBody(req);
+    // 管理员鉴权：任意一个站的管理员都可以改
+    let isAdmin = false;
+    for (const site of ["language", "math"]) {
+      const prefix = SITE_PREFIX[site];
+      const users = ensureBuiltins(Array.isArray(values[prefix + "users"]) ? values[prefix + "users"] : []).users;
+      const me = body.password
+        ? verifyWithPassword(users, body.email || "", body.password)
+        : verifyUser(users, body.email || "", body.auth || "");
+      if (me?.isAdmin) { isAdmin = true; break; }
+    }
+    if (!isAdmin) return json(res, 403, { ok: false, error: "仅管理员可修改 AI 配置" });
+
+    const incoming = body.config || {};
+    const current = getAiConfig(values);
+    const next = {
+      enabled: incoming.enabled === true,
+      apiUrl: typeof incoming.apiUrl === "string" ? incoming.apiUrl.trim() : "",
+      model: typeof incoming.model === "string" ? incoming.model.trim() : "",
+      apiKey: typeof incoming.apiKey === "string" && incoming.apiKey.trim() ? incoming.apiKey.trim() : current.apiKey,
+      systemPrompt: typeof incoming.systemPrompt === "string" && incoming.systemPrompt.trim() ? incoming.systemPrompt.trim() : DEFAULT_AI_CONFIG.systemPrompt,
+    };
+    await mutateStore((data) => {
+      data["ai-config"] = next;
+      return true;
+    });
+    return json(res, 200, { ok: true, data: { saved: true, config: maskAiConfig(next) } });
+  }
+  json(res, 405, { ok: false, error: "method not allowed" });
+}
+
+// ---------- 发送注册验证码（163 SMTP） ----------
+function smtpSend({ user, pass, to, subject, text }) {
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect({ host: MAIL_SMTP_HOST, port: MAIL_SMTP_PORT, rejectUnauthorized: false }, () => {
+      let step = 0;
+      let buf = "";
+      const commands = [
+        `EHLO ${MAIL_SMTP_HOST}`,
+        "AUTH LOGIN",
+        Buffer.from(user).toString("base64"),
+        Buffer.from(pass).toString("base64"),
+        `MAIL FROM:<${user}>`,
+        `RCPT TO:<${to}>`,
+        "DATA",
+        [
+          `From: =?UTF-8?B?${Buffer.from("学习平台").toString("base64")}?= <${user}>`,
+          `To: <${to}>`,
+          `Subject: =?UTF-8?B?${Buffer.from(subject).toString("base64")}?=`,
+          "MIME-Version: 1.0",
+          "Content-Type: text/plain; charset=UTF-8",
+          "Content-Transfer-Encoding: base64",
+          "",
+          Buffer.from(text, "utf8").toString("base64"),
+          ".",
+        ].join("\r\n"),
+        "QUIT",
+      ];
+      socket.on("data", (d) => {
+        buf += d.toString("utf8");
+        const code = Number(buf.slice(0, 3));
+        if (code >= 200 && code < 400) {
+          buf = "";
+          if (step >= commands.length) { socket.end(); return resolve(); }
+          socket.write(commands[step++] + "\r\n");
+        } else if (code >= 400) {
+          socket.end();
+          reject(new Error(buf.trim()));
+        }
+      });
+      socket.write(commands[step++] + "\r\n");
+    });
+    socket.on("error", (e) => reject(new Error(`SMTP 连接失败: ${e.message}`)));
+    setTimeout(() => { socket.destroy(); reject(new Error("SMTP 超时")); }, 15000);
+  });
+}
+
+async function handleSendCode(req, res) {
+  if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed" });
+  const body = await readBody(req);
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!EMAIL_RE.test(email)) return json(res, 400, { ok: false, error: "邮箱格式不正确" });
+
+  const values = (await readStore()).values;
+  const existing = values["reg-code:" + email];
+  if (existing && Date.now() - existing.lastSentAt < 60_000) {
+    return json(res, 429, { ok: false, error: "请稍后再试，验证码已发送过" });
+  }
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  await mutateStore((data) => {
+    data["reg-code:" + email] = { code, expiresAt: Date.now() + 10 * 60 * 1000, lastSentAt: Date.now() };
+    return true;
+  });
+  try {
+    await smtpSend({
+      user: MAIL_SENDER,
+      pass: MAIL_SMTP_PASS,
+      to: email,
+      subject: "【学习平台】注册验证码",
+      text: `您正在注册学习平台账号，验证码是：${code}\n\n10 分钟内有效。如果不是您本人操作，请忽略此邮件。`,
+    });
+  } catch (e) {
+    return json(res, 502, { ok: false, error: `邮件发送失败：${e.message}` });
+  }
+  json(res, 200, { ok: true, data: { sent: true } });
+}
+
+// ---------- AI 代理 ----------
+async function handleAiProxy(req, res) {
+  if (req.method !== "POST") return json(res, 405, { ok: false, error: "method not allowed" });
+  const values = (await readStore()).values;
+  const cfg = getAiConfig(values);
+  if (!cfg.enabled || !cfg.apiUrl || !cfg.model || !cfg.apiKey) {
+    return json(res, 503, { ok: false, error: "AI 助手尚未配置，请联系管理员" });
+  }
+  const body = await readBody(req);
+  const input = Array.isArray(body.messages) ? body.messages : [];
+  const messages = [
+    { role: "system", content: cfg.systemPrompt || DEFAULT_AI_CONFIG.systemPrompt },
+    ...input.filter((m) => m && typeof m.content === "string").slice(-20),
+  ];
+  try {
+    const upstream = await fetch(cfg.apiUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.apiKey}` },
+      body: JSON.stringify({ model: cfg.model, messages, temperature: 0.7 }),
+    });
+    if (!upstream.ok) {
+      const text = await upstream.text();
+      return json(res, 502, { ok: false, error: `AI 接口错误 ${upstream.status}: ${text.slice(0, 200)}` });
+    }
+    const data = await upstream.json();
+    const reply = data?.choices?.[0]?.message?.content ?? "";
+    if (!reply) return json(res, 502, { ok: false, error: "AI 接口没有返回内容" });
+    json(res, 200, { ok: true, data: { reply } });
+  } catch (e) {
+    json(res, 502, { ok: false, error: `AI 接口调用失败: ${e.message}` });
+  }
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let raw = "";
+    req.on("data", c => raw += c);
+    req.on("end", () => { try { resolve(JSON.parse(raw)); } catch { resolve({}); } });
+  });
+}
+
+// ---------- Static file serving ----------
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript",
+  ".css": "text/css",
+  ".json": "application/json",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+};
+
+async function serveStatic(req, res) {
+  const url = new URL(req.url, "http://localhost");
+  let path = decodeURIComponent(url.pathname);
+  
+  // SPA fallback: serve index.html for non-file routes
+  let filePath = join(DIST, path);
+  if (path === "/" || !extname(path)) {
+    // Try index.html for root, or check if it's an SPA route
+    const candidate = join(DIST, path === "/" ? "index.html" : path);
+    if (existsSync(candidate) && !extname(path)) {
+      filePath = join(DIST, path, "index.html");
+    } else {
+      filePath = join(DIST, "index.html");
+    }
+  }
+  
+  // Security: prevent path traversal
+  if (!filePath.startsWith(DIST)) {
+    res.writeHead(403); res.end("Forbidden"); return;
+  }
+  
+  try {
+    const data = await readFile(filePath);
+    const mime = MIME[extname(filePath)] || "application/octet-stream";
+    res.writeHead(200, { "Content-Type": mime, "Cache-Control": "public, max-age=3600" });
+    res.end(data);
+  } catch {
+    // 404 fallback to index.html (SPA routing)
+    try {
+      const idx = await readFile(join(DIST, "index.html"));
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(idx);
+    } catch {
+      res.writeHead(404); res.end("Not Found");
+    }
+  }
+}
+
+// ---------- Main server ----------
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, "http://localhost");
+    const path = url.pathname;
+
+    // API routes
+    if (path === "/api/sync") {
+      if (req.method === "OPTIONS") { setCORS(res); res.writeHead(204); res.end(); return; }
+      return await handleSync(req, res);
+    }
+    if (path === "/api/store") {
+      if (req.method === "OPTIONS") { setCORS(res); res.writeHead(204); res.end(); return; }
+      return await handleStore(req, res);
+    }
+    if (path === "/api/health") {
+      if (req.method === "OPTIONS") { setCORS(res); res.writeHead(204); res.end(); return; }
+      return handleHealth(res);
+    }
+    if (path === "/api/ai-config") {
+      if (req.method === "OPTIONS") { setCORS(res); res.writeHead(204); res.end(); return; }
+      return await handleAiConfig(req, res);
+    }
+    if (path === "/api/send-code") {
+      if (req.method === "OPTIONS") { setCORS(res); res.writeHead(204); res.end(); return; }
+      return await handleSendCode(req, res);
+    }
+    if (path === "/api/ai-proxy") {
+      if (req.method === "OPTIONS") { setCORS(res); res.writeHead(204); res.end(); return; }
+      return await handleAiProxy(req, res);
+    }
+
+    // Static files + SPA fallback
+    return await serveStatic(req, res);
+  } catch (error) {
+    console.error("Request failed:", error.message);
+    if (!res.headersSent) json(res, 503, { ok: false, error: "cloud storage temporarily unavailable" });
+  }
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`🚀 LinguaVerse server running on http://0.0.0.0:${PORT}`);
+  console.log(`📡 API: /api/sync /api/store /api/health`);
+  console.log(`🌐 Static: dist/ (SPA with fallback)`);
+});
